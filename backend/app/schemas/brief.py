@@ -264,6 +264,7 @@ class BriefListItem(BaseModel):
     id: str
     slug: str
     title: str
+    scope_label: str = "General Scope"
     core_deliverable: str
     confirmed_count: int
     unclear_count: int

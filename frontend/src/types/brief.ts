@@ -119,6 +119,7 @@ export interface BriefListItem {
   id: string;
   slug: string;
   title: string;
+  scope_label?: string;
   core_deliverable: string;
   confirmed_count: number;
   unclear_count: number;

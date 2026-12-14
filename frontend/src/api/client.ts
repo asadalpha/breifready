@@ -111,3 +111,25 @@ export function deleteBriefSnapshot(slug: string, jwt: string): Promise<void> {
     headers: { Authorization: `Bearer ${jwt}` },
   });
 }
+
+export function updateBriefSnapshot(
+  slug: string,
+  payload: {
+    title?: string;
+    findings?: FindingItem[];
+    draft_brief?: DraftBrief;
+    questions?: ClientQuestion[];
+    change_summary?: string;
+  },
+  editToken?: string | null,
+  jwt?: string | null,
+): Promise<BriefSnapshotResponse> {
+  const headers: Record<string, string> = {};
+  if (editToken) headers['X-Edit-Token'] = editToken;
+  if (jwt) headers.Authorization = `Bearer ${jwt}`;
+  return requestJson<BriefSnapshotResponse>(`/briefs/${encodeURIComponent(slug)}`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify(payload),
+  });
+}

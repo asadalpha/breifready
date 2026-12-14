@@ -156,6 +156,7 @@ async def list_my_briefs(
                 id=str(snap.id),
                 slug=snap.slug,
                 title=snap.title,
+                scope_label=snap.draft_brief.get("scope_label", "General Scope"),
                 core_deliverable=snap.draft_brief.get("core_deliverable", "To be confirmed"),
                 confirmed_count=confirmed,
                 unclear_count=unclear,

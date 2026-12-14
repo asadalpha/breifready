@@ -296,6 +296,8 @@ export default {
             id: r.id,
             slug: r.slug,
             title: r.title,
+            scope_label:
+              (r.draft_brief as { scope_label?: string })?.scope_label || 'General Scope',
             core_deliverable:
               (r.draft_brief as { core_deliverable?: string })?.core_deliverable || 'To be confirmed',
             confirmed_count: Number(r.confirmed_count ?? 0),
@@ -471,6 +473,75 @@ export default {
             expires_at: snap.expires_at,
             created_at: snap.created_at,
             updated_at: snap.updated_at,
+          });
+        }
+
+        if (method === 'PATCH') {
+          if (!canEdit) return jsonResponse({ detail: 'Edit permission required.' }, 403);
+          const patch = (await request.json()) as {
+            title?: string;
+            findings?: FindingItem[];
+            draft_brief?: DraftBrief;
+            questions?: ClientQuestion[];
+            change_summary?: string;
+          };
+          const nextTitle = patch.title ? patch.title.slice(0, 160) : (snap.title as string);
+          const nextDraft = patch.draft_brief ?? snap.draft_brief;
+
+          await sql`
+            UPDATE brief_snapshots
+            SET title = ${nextTitle}, draft_brief = ${JSON.stringify(nextDraft)}::jsonb, updated_at = NOW()
+            WHERE id = ${snap.id}
+          `;
+
+          if (patch.findings) {
+            await sql`DELETE FROM brief_items WHERE brief_id = ${snap.id}`;
+            for (let idx = 0; idx < patch.findings.length; idx++) {
+              const f = patch.findings[idx];
+              await sql`
+                INSERT INTO brief_items (
+                  id, brief_id, client_item_id, dimension, field_key, label, value, status,
+                  reason, quote_text, start_char, end_char, match_type, source,
+                  downgraded_from, downgrade_note, user_note, sort_order
+                ) VALUES (
+                  ${crypto.randomUUID()}, ${snap.id}, ${f.id}, ${f.dimension}, ${f.field_key ?? null},
+                  ${f.label.slice(0, 120)}, ${f.value}, ${f.status}, ${f.reason ?? null},
+                  ${f.quote_span?.quote ?? null}, ${f.quote_span?.start_char ?? null},
+                  ${f.quote_span?.end_char ?? null}, ${f.quote_span?.match_type ?? null},
+                  ${f.source}, ${f.downgraded_from ?? null}, ${f.downgrade_note ?? null},
+                  ${f.user_note ?? null}, ${idx}
+                )
+              `;
+            }
+          }
+
+          if (patch.questions) {
+            await sql`DELETE FROM brief_questions WHERE brief_id = ${snap.id}`;
+            for (const q of patch.questions) {
+              await sql`
+                INSERT INTO brief_questions (
+                  id, brief_id, client_q_id, priority, rank, question_text, linked_item_ids, resolved
+                ) VALUES (
+                  ${crypto.randomUUID()}, ${snap.id}, ${q.id}, ${q.priority}, ${q.rank},
+                  ${q.question}, ${JSON.stringify(q.linked_item_ids ?? [])}::jsonb, ${Boolean(q.resolved)}
+                )
+              `;
+            }
+          }
+
+          return jsonResponse({
+            id: snap.id,
+            slug: snap.slug,
+            title: nextTitle,
+            raw_text: snap.raw_text,
+            findings: patch.findings ?? [],
+            draft_brief: nextDraft,
+            questions: patch.questions ?? [],
+            can_edit: true,
+            owner_user_id: snap.owner_user_id,
+            expires_at: snap.expires_at,
+            created_at: snap.created_at,
+            updated_at: new Date().toISOString(),
           });
         }
 

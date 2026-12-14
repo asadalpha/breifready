@@ -1,11 +1,14 @@
 import { useState } from 'react';
-import type { DraftBrief } from '../types/brief';
+import type { ClientQuestion, DraftBrief } from '../types/brief';
+import { exportClientBriefPdf } from '../utils/exportPdf';
 import { type CopyFormat, formatBriefText, formatChecklistText } from '../utils/formatExport';
 
 interface BriefChecklistPaneProps {
   brief: DraftBrief;
+  questions: ClientQuestion[];
   onToggleChecklist: (checklistId: string) => void;
   onUpdateScopedField: (fieldKey: string, value: string) => void;
+  onJumpToQuestions: () => void;
 }
 
 const LEGACY_FIELDS: Array<{ key: keyof DraftBrief; label: string }> = [
@@ -20,21 +23,35 @@ const LEGACY_FIELDS: Array<{ key: keyof DraftBrief; label: string }> = [
 
 export function BriefChecklistPane({
   brief,
+  questions,
   onToggleChecklist,
   onUpdateScopedField,
+  onJumpToQuestions,
 }: BriefChecklistPaneProps) {
   const [format, setFormat] = useState<CopyFormat>('markdown');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [copyError, setCopyError] = useState<string | null>(null);
+  const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const copyText = async (key: string, content: string) => {
-    setCopyError(null);
+    setActionError(null);
     try {
       await navigator.clipboard.writeText(content);
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(null), 1600);
     } catch {
-      setCopyError('Clipboard access blocked by browser.');
+      setActionError('Clipboard access blocked by browser.');
+    }
+  };
+
+  const handleDownloadPdf = () => {
+    setActionError(null);
+    try {
+      const filename = exportClientBriefPdf(brief, questions);
+      setPdfNotice(`Saved ${filename}`);
+      setTimeout(() => setPdfNotice(null), 2200);
+    } catch {
+      setActionError('Could not generate PDF.');
     }
   };
 
@@ -47,9 +64,11 @@ export function BriefChecklistPane({
           value: String(brief[f.key] ?? 'To be confirmed'),
         }));
 
+  const openCount = questions.filter((q) => !q.resolved).length;
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex rounded-md border border-white/10 p-0.5 text-[11px]">
           <button
             type="button"
@@ -71,16 +90,25 @@ export function BriefChecklistPane({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => copyText('brief', formatBriefText(brief, format))}
-          className="rounded-md bg-white px-2.5 py-1 text-xs font-medium text-zinc-950 transition hover:bg-zinc-200"
-        >
-          {copiedKey === 'brief' ? 'Copied Brief' : 'Copy Brief'}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleDownloadPdf}
+            className="rounded-md border border-white/15 px-2.5 py-1 text-xs font-medium text-zinc-200 transition hover:border-white/30 hover:text-white"
+          >
+            {pdfNotice ? 'PDF Saved' : 'Save PDF'}
+          </button>
+          <button
+            type="button"
+            onClick={() => copyText('brief', formatBriefText(brief, format))}
+            className="rounded-md bg-white px-2.5 py-1 text-xs font-medium text-zinc-950 transition hover:bg-zinc-200"
+          >
+            {copiedKey === 'brief' ? 'Copied Brief' : 'Copy Brief'}
+          </button>
+        </div>
       </div>
 
-      {copyError && <p className="text-xs text-rose-400">{copyError}</p>}
+      {actionError && <p className="text-xs text-rose-400">{actionError}</p>}
 
       <div className="space-y-2">
         {brief.scope_label && (
@@ -149,6 +177,24 @@ export function BriefChecklistPane({
             ))}
           </ul>
         )}
+      </div>
+
+      {/* Clear Next-Step Client Handoff Callout */}
+      <div className="border-t border-white/[0.08] pt-4">
+        <div className="flex items-center justify-between gap-3 text-xs">
+          <span className="text-zinc-500">
+            Next: send PDF summary or {openCount} open question{openCount === 1 ? '' : 's'}
+          </span>
+          {openCount > 0 && (
+            <button
+              type="button"
+              onClick={onJumpToQuestions}
+              className="shrink-0 font-medium text-zinc-200 hover:text-white"
+            >
+              Review Questions →
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

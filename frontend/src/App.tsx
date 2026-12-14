@@ -6,6 +6,7 @@ import {
   listMyBriefs,
   loadBriefSnapshot,
   saveBriefSnapshot,
+  updateBriefSnapshot,
 } from './api/client';
 import { AnalysisLoader } from './components/AnalysisLoader';
 import { AuthModal } from './components/AuthModal';
@@ -13,6 +14,7 @@ import { BriefChecklistPane } from './components/BriefChecklistPane';
 import { FindingsPane } from './components/FindingsPane';
 import { MyBriefsModal } from './components/MyBriefsModal';
 import { QuestionBuilderPane } from './components/QuestionBuilderPane';
+import { RequestListView } from './components/RequestListView';
 import { SourceViewerPane } from './components/SourceViewerPane';
 import {
   type AuthSessionState,
@@ -29,6 +31,7 @@ import type {
   SampleRequest,
 } from './types/brief';
 import { recomputeDraftBrief, syncQuestionsWithFindings } from './utils/briefSync';
+import { exportClientBriefPdf } from './utils/exportPdf';
 import { clearLocalDraft, loadLocalDraft, saveLocalDraft } from './utils/storage';
 
 const FALLBACK_SAMPLES: SampleRequest[] = [
@@ -71,6 +74,7 @@ export default function App() {
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(
     () => loadLocalDraft()?.analysis ?? null,
   );
+  const [activeSlug, setActiveSlug] = useState<string | null>(null);
   const [activeFindingId, setActiveFindingId] = useState<string | null>(null);
   const [rightTab, setRightTab] = useState<'brief' | 'questions'>('brief');
   const [mobilePane, setMobilePane] = useState<'source' | 'findings' | 'output'>('findings');
@@ -79,6 +83,7 @@ export default function App() {
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [copiedShare, setCopiedShare] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [pdfExported, setPdfExported] = useState(false);
 
   const [auth, setAuth] = useState<AuthSessionState>({ user: null, jwt: null });
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -86,13 +91,17 @@ export default function App() {
   const [myBriefs, setMyBriefs] = useState<BriefListItem[]>([]);
   const [loadingBriefs, setLoadingBriefs] = useState(false);
 
-  const applySnapshot = (snap: {
-    raw_text: string;
-    findings: FindingItem[];
-    draft_brief: DraftBrief;
-    questions: AnalysisResult['questions'];
-  }) => {
+  const applySnapshot = (
+    snap: {
+      slug?: string;
+      raw_text: string;
+      findings: FindingItem[];
+      draft_brief: DraftBrief;
+      questions: AnalysisResult['questions'];
+    },
+  ) => {
     setInputText(snap.raw_text);
+    setActiveSlug(snap.slug ?? null);
     setAnalysis({
       schema_version: '1.0',
       raw_text: snap.raw_text,
@@ -115,6 +124,20 @@ export default function App() {
     setActiveFindingId(snap.findings[0]?.id ?? null);
   };
 
+  const refreshMyBriefs = async (jwtOverride?: string | null) => {
+    const token = jwtOverride ?? auth.jwt ?? (auth.user ? await fetchJwtToken() : null);
+    if (!token) return;
+    setLoadingBriefs(true);
+    try {
+      const list = await listMyBriefs(token);
+      setMyBriefs(list);
+    } catch {
+      // keep existing list if background refresh fails
+    } finally {
+      setLoadingBriefs(false);
+    }
+  };
+
   useEffect(() => {
     fetchSamples()
       .then((list) => {
@@ -125,10 +148,16 @@ export default function App() {
       });
 
     if (isNeonAuthConfigured) {
-      getAuthSession().then(setAuth).catch(() => {});
+      getAuthSession()
+        .then((session) => {
+          setAuth(session);
+          if (session.user && session.jwt) {
+            void refreshMyBriefs(session.jwt);
+          }
+        })
+        .catch(() => {});
     }
 
-    // Load shared brief snapshot when opened directly via /brief/:slug
     const match = window.location.pathname.match(/^\/brief\/([A-Za-z0-9_-]+)\/?$/);
     if (match) {
       const slug = match[1];
@@ -147,6 +176,28 @@ export default function App() {
     }, 300);
     return () => clearTimeout(timer);
   }, [inputText, analysis]);
+
+  // Debounced cloud sync when editing an already-saved brief
+  useEffect(() => {
+    if (!analysis || !activeSlug) return;
+    const editToken = getStoredEditToken(activeSlug);
+    if (!editToken && !auth.jwt) return;
+
+    const timer = setTimeout(() => {
+      void updateBriefSnapshot(
+        activeSlug,
+        {
+          findings: analysis.findings,
+          draft_brief: analysis.draft_brief,
+          questions: analysis.questions,
+          change_summary: 'Updated review findings',
+        },
+        editToken,
+        auth.jwt,
+      ).catch(() => {});
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [analysis, activeSlug, auth.jwt]);
 
   const ensureFreshJwt = async (): Promise<string | null> => {
     if (!auth.user) return null;
@@ -169,10 +220,37 @@ export default function App() {
     setLoading(true);
     setError(null);
     setShareUrl(null);
+    setActiveSlug(null);
     try {
       const result = await analyzeClientMessage(target);
       setAnalysis(result);
       setActiveFindingId(result.findings[0]?.id ?? null);
+
+      // Automatically persist to user's NeonDB history when signed in
+      const jwt = await ensureFreshJwt();
+      if (jwt) {
+        try {
+          const title =
+            result.draft_brief.core_deliverable !== 'To be confirmed'
+              ? result.draft_brief.core_deliverable
+              : target.trim().slice(0, 48);
+          const saved = await saveBriefSnapshot(
+            {
+              title,
+              raw_text: result.raw_text,
+              findings: result.findings,
+              draft_brief: result.draft_brief,
+              questions: result.questions,
+            },
+            jwt,
+          );
+          storeEditToken(saved.slug, saved.edit_token);
+          setActiveSlug(saved.slug);
+          void refreshMyBriefs(jwt);
+        } catch {
+          // do not block user review if background history write fails
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Analysis failed.');
     } finally {
@@ -242,6 +320,10 @@ export default function App() {
 
   const handleSaveShare = async () => {
     if (!analysis) return;
+    if (activeSlug) {
+      setShareUrl(`${window.location.origin}/brief/${activeSlug}`);
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -260,11 +342,25 @@ export default function App() {
         jwt,
       );
       storeEditToken(saved.slug, saved.edit_token);
+      setActiveSlug(saved.slug);
       setShareUrl(`${window.location.origin}${saved.share_url}`);
+      if (jwt) void refreshMyBriefs(jwt);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save snapshot.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleExportPdf = () => {
+    if (!analysis) return;
+    setError(null);
+    try {
+      exportClientBriefPdf(analysis.draft_brief, analysis.questions);
+      setPdfExported(true);
+      setTimeout(() => setPdfExported(false), 1800);
+    } catch {
+      setError('Could not generate PDF.');
     }
   };
 
@@ -281,18 +377,7 @@ export default function App() {
 
   const handleOpenMyBriefs = async () => {
     setShowMyBriefs(true);
-    setLoadingBriefs(true);
-    try {
-      const jwt = await ensureFreshJwt();
-      if (jwt) {
-        const list = await listMyBriefs(jwt);
-        setMyBriefs(list);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load saved briefs.');
-    } finally {
-      setLoadingBriefs(false);
-    }
+    await refreshMyBriefs();
   };
 
   const handleLoadSavedBrief = async (slug: string) => {
@@ -312,8 +397,16 @@ export default function App() {
       if (!jwt) return;
       await deleteBriefSnapshot(slug, jwt);
       setMyBriefs((prev) => prev.filter((b) => b.slug !== slug));
+      if (activeSlug === slug) setActiveSlug(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not delete brief.');
+    }
+  };
+
+  const handleAuthSuccess = (session: AuthSessionState) => {
+    setAuth(session);
+    if (session.user && session.jwt) {
+      void refreshMyBriefs(session.jwt);
     }
   };
 
@@ -322,12 +415,14 @@ export default function App() {
       await signOutFromNeon();
     } finally {
       setAuth({ user: null, jwt: null });
+      setMyBriefs([]);
       setShowMyBriefs(false);
     }
   };
 
   const handleBackToInput = () => {
     setAnalysis(null);
+    setActiveSlug(null);
     setActiveFindingId(null);
     setError(null);
     setShareUrl(null);
@@ -347,10 +442,14 @@ export default function App() {
       {/* Minimal Architectural Header */}
       <header className="border-b border-white/[0.08]">
         <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-3.5">
-          <div className="flex items-center gap-2.5 text-xs font-medium uppercase tracking-[0.2em] text-zinc-300">
+          <button
+            type="button"
+            onClick={handleBackToInput}
+            className="flex items-center gap-2.5 text-xs font-medium uppercase tracking-[0.2em] text-zinc-300 hover:text-white"
+          >
             <span className="h-1.5 w-1.5 bg-orange-500" aria-hidden="true" />
             BriefReady
-          </div>
+          </button>
 
           <div className="flex items-center gap-2">
             {analysis && !loading && (
@@ -364,11 +463,18 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={handleExportPdf}
+                  className="rounded-md border border-white/15 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-white/30 hover:text-white"
+                >
+                  {pdfExported ? 'PDF Saved' : 'Save PDF'}
+                </button>
+                <button
+                  type="button"
                   onClick={handleSaveShare}
                   disabled={saving}
                   className="rounded-md bg-white px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-zinc-200 disabled:opacity-50"
                 >
-                  {saving ? 'Saving...' : shareUrl ? 'Saved' : 'Save & Share'}
+                  {saving ? 'Saving...' : shareUrl ? 'Link Ready' : 'Save & Share'}
                 </button>
               </>
             )}
@@ -407,36 +513,36 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col px-6 py-6">
+      <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col px-6 py-8">
         {loading ? (
           <div className="flex flex-1 items-center justify-center py-12">
             <AnalysisLoader />
           </div>
         ) : !analysis ? (
-          /* Editorial Single-Textbox Workspace (No glowing AI-slop blobs) */
-          <div className="flex flex-1 flex-col items-center justify-center py-10">
-            <div className="w-full max-w-2xl space-y-8">
-              <div className="space-y-4">
+          <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col justify-center space-y-12 py-4">
+            {/* Editorial Hero + Single Focused Textbox */}
+            <div className="space-y-7">
+              <div className="space-y-3.5">
                 <div className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.22em] text-zinc-500">
                   <span className="h-1.5 w-1.5 bg-orange-500" aria-hidden="true" />
                   Client Request Review
                 </div>
-                <h1 className="text-3xl font-normal tracking-[-0.025em] leading-[1.18] text-zinc-500 sm:text-[38px]">
+                <h1 className="text-3xl font-normal tracking-[-0.025em] leading-[1.16] text-zinc-500 sm:text-[42px]">
                   Client Request,{' '}
                   <span className="font-medium text-white">Verified Before You Quote.</span>
                 </h1>
-                <p className="max-w-lg text-[15px] leading-[1.7] text-zinc-400">
-                  Paste any message from WhatsApp, Slack, or email. BriefReady separates stated
-                  facts from assumptions, keeps open decisions marked{' '}
-                  <span className="text-amber-300/90">To be confirmed</span>, and drafts the
-                  client follow-up.
+                <p className="max-w-xl text-[15px] leading-[1.7] text-zinc-400">
+                  Paste any message from WhatsApp, Slack, or email—whether it is a website, app,
+                  tool, or logo. BriefReady verifies every quote verbatim, locks open gaps as{' '}
+                  <span className="text-amber-300/90">To be confirmed</span>, and builds a
+                  client-ready PDF &amp; reply.
                 </p>
               </div>
 
               <div className="rounded-xl border border-white/15 bg-zinc-950 p-5">
                 <textarea
                   aria-label="Paste client message"
-                  rows={6}
+                  rows={5}
                   maxLength={10000}
                   value={inputText}
                   onChange={(e) => setInputText(e.target.value)}
@@ -445,7 +551,7 @@ export default function App() {
                       void handleAnalyze();
                     }
                   }}
-                  placeholder='Paste a WhatsApp, Slack, or email message (e.g. "Build a modern website quickly.")...'
+                  placeholder='Paste a WhatsApp, Slack, or email message (e.g. "Design a modern logo in SVG quickly.")...'
                   className="w-full resize-none rounded-lg border border-white/10 bg-[#0a0a0a] p-4 text-[14px] leading-[1.65] text-white placeholder:text-zinc-600 focus:border-white/30 focus:outline-none"
                 />
 
@@ -498,6 +604,51 @@ export default function App() {
                 </div>
               </div>
             </div>
+
+            {/* Logged-in Request History List View */}
+            {auth.user && (
+              <RequestListView
+                briefs={myBriefs}
+                loading={loadingBriefs}
+                onOpen={handleLoadSavedBrief}
+                onDelete={handleDeleteSavedBrief}
+              />
+            )}
+
+            {/* What Happens After You Paste — Architectural 3-Column Impact Grid */}
+            <section
+              aria-label="What you get after analysis"
+              className="grid grid-cols-1 gap-6 border-t border-white/[0.08] pt-8 sm:grid-cols-3"
+            >
+              <div className="space-y-2">
+                <div className="font-mono text-[11px] uppercase tracking-[0.16em] text-zinc-500">
+                  01 · Lock Confirmed Scope
+                </div>
+                <p className="text-xs leading-[1.7] text-zinc-400">
+                  Every stated requirement cites exact client wording. Unsettled decisions stay
+                  marked <span className="text-amber-300/90">To be confirmed</span> so nothing
+                  becomes a silent assumption.
+                </p>
+              </div>
+              <div className="space-y-2 sm:border-l sm:border-white/[0.08] sm:pl-6">
+                <div className="font-mono text-[11px] uppercase tracking-[0.16em] text-zinc-500">
+                  02 · Send Client Questions
+                </div>
+                <p className="text-xs leading-[1.7] text-zinc-400">
+                  Blockers and vague terms turn into 3–6 plain-English questions ready to paste back
+                  into WhatsApp, Slack, or email in one reply.
+                </p>
+              </div>
+              <div className="space-y-2 sm:border-l sm:border-white/[0.08] sm:pl-6">
+                <div className="font-mono text-[11px] uppercase tracking-[0.16em] text-zinc-500">
+                  03 · Export PDF for Sign-Off
+                </div>
+                <p className="text-xs leading-[1.7] text-zinc-400">
+                  Download a clean client-ready PDF scope sheet with deliverables checklist and open
+                  confirmations to attach directly to your quote.
+                </p>
+              </div>
+            </section>
           </div>
         ) : (
           /* Uncluttered Split Review Workspace */
@@ -521,13 +672,6 @@ export default function App() {
                 >
                   {copiedShare ? 'Copied' : 'Copy link'}
                 </button>
-              </div>
-            )}
-
-            {analysis.meta.used_fallback && (
-              <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3.5 py-2 text-xs text-amber-200">
-                Offline rules mode active ({analysis.meta.analysis_ms} ms) — every quote is still
-                verified verbatim against your pasted text.
               </div>
             )}
 
@@ -616,8 +760,10 @@ export default function App() {
                   {rightTab === 'brief' ? (
                     <BriefChecklistPane
                       brief={analysis.draft_brief}
+                      questions={analysis.questions}
                       onToggleChecklist={handleToggleChecklist}
                       onUpdateScopedField={handleUpdateScopedField}
+                      onJumpToQuestions={() => setRightTab('questions')}
                     />
                   ) : (
                     <QuestionBuilderPane
@@ -633,7 +779,7 @@ export default function App() {
       </main>
 
       {showAuthModal && (
-        <AuthModal onClose={() => setShowAuthModal(false)} onSuccess={(s) => setAuth(s)} />
+        <AuthModal onClose={() => setShowAuthModal(false)} onSuccess={handleAuthSuccess} />
       )}
 
       {showMyBriefs && (
